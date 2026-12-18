@@ -1171,7 +1171,10 @@ Mobs.running = false
 Mobs.cache = {}
 Mobs.cacheAt = -1
 Mobs.cachePeriod = 2.0
-Mobs.nodeCap = 4000
+-- A Roblox map runs past 4000 instances easily, and a scan that stops
+-- early finds no mobs while looking exactly like a map with no mobs.
+Mobs.nodeCap = 20000
+Mobs.lastScan = { scanned = 0, humanoids = 0, players = 0, noRoot = 0, mobs = 0, capped = false }
 Mobs.lastSwing = 0
 Mobs.swings = 0
 Mobs.lastCount = 0
@@ -1206,6 +1209,32 @@ function Mobs.isPlayerCharacter(model, playerSet)
     return false
 end
 
+--- The part of a model to aim at and touch. The usual names first, then
+--- whatever the model actually has: a custom rig names its parts what it
+--- likes, and a mob with no match used to be dropped without a word.
+function Mobs.rootOf(model)
+    local names = { "HumanoidRootPart", "Torso", "UpperTorso", "Head" }
+    for _, name in ipairs(names) do
+        local found = nil
+        pcall(function() found = model:FindFirstChild(name) end)
+        if found then
+            local okPart, isPart = pcall(function() return found:IsA("BasePart") end)
+            if okPart and isPart then return found end
+        end
+    end
+    local primary = nil
+    pcall(function() primary = model.PrimaryPart end)
+    if primary then return primary end
+    local ok, children = pcall(function() return model:GetDescendants() end)
+    if ok and children then
+        for _, child in ipairs(children) do
+            local okPart, isPart = pcall(function() return child:IsA("BasePart") end)
+            if okPart and isPart then return child end
+        end
+    end
+    return nil
+end
+
 --- Models in the workspace with a Humanoid that nobody is playing.
 --- Rebuilt on its own slow timer, because walking the whole workspace
 --- every attack period is not something a phone should be asked to do.
@@ -1232,30 +1261,121 @@ function Mobs.gather(force)
         return out
     end
 
-    local scanned = 0
+    local stats = { scanned = 0, humanoids = 0, players = 0, noRoot = 0, mobs = 0, capped = false }
     for _, item in ipairs(items) do
-        scanned = scanned + 1
-        if scanned > Mobs.nodeCap then break end
+        stats.scanned = stats.scanned + 1
+        if stats.scanned > Mobs.nodeCap then
+            stats.capped = true
+            break
+        end
         local okClass, isHumanoid = pcall(function() return item:IsA("Humanoid") end)
         if okClass and isHumanoid then
+            stats.humanoids = stats.humanoids + 1
             local model = nil
             pcall(function() model = item.Parent end)
-            if model ~= nil and model ~= myCharacter
-                and not Mobs.isPlayerCharacter(model, playerSet) then
-                local root = nil
-                pcall(function()
-                    root = model:FindFirstChild("HumanoidRootPart")
-                        or model:FindFirstChild("Torso")
-                        or model:FindFirstChild("UpperTorso")
-                end)
+            if model == nil then
+                -- nothing to aim at
+            elseif model == myCharacter or Mobs.isPlayerCharacter(model, playerSet) then
+                stats.players = stats.players + 1
+            else
+                local root = Mobs.rootOf(model)
                 local name = "?"
                 pcall(function() name = model.Name end)
+                if not root then
+                    stats.noRoot = stats.noRoot + 1
+                end
+                stats.mobs = stats.mobs + 1
                 out[#out + 1] = { model = model, humanoid = item, root = root, name = name }
             end
         end
     end
+    Mobs.lastScan = stats
     Mobs.cache = out
     return out
+end
+
+--- Walk the whole attack once and say what happened at each step. This
+--- is the answer to "it does not work": every stage that can quietly
+--- produce nothing reports its own number.
+function Mobs.diagnose()
+    local lines = {}
+    local function add(text) lines[#lines + 1] = text end
+
+    local gaps = Config.missing("mobs")
+    add("방식: " .. tostring(Config.data.mobMode))
+    add(#gaps == 0 and "설정: 준비됨" or ("설정 부족: " .. table.concat(gaps, ", ")))
+
+    local character, humanoid, root = Char.get()
+    add("내 캐릭터: " .. (character and "있음" or "없음")
+        .. " / 루트: " .. (root and "있음" or "없음"))
+    if not root then
+        add("캐릭터가 없으면 아무것도 못 한다. 리스폰하고 다시 눌러라.")
+        return lines
+    end
+
+    local entries = Mobs.gather(true)
+    local stats = Mobs.lastScan
+    add(string.format("워크스페이스 인스턴스 %d개 검사%s",
+        stats.scanned, stats.capped and " (상한에서 잘림!)" or ""))
+    add(string.format("Humanoid %d개 발견 → 플레이어 %d 제외 → 몹 %d",
+        stats.humanoids, stats.players, stats.mobs))
+    if stats.noRoot > 0 then
+        add(string.format("그중 %d마리는 닿을 부품이 없다", stats.noRoot))
+    end
+    if stats.humanoids == 0 then
+        add("Humanoid 가 하나도 없다. 이 게임의 몹은 Humanoid 를 안 쓰는 구조다.")
+        add("덤프 탭 → 트리 로 몹이 뭘로 되어 있는지 보고 알려줘라.")
+        return lines
+    end
+    if #entries == 0 then
+        add("몹으로 분류된 게 없다.")
+        return lines
+    end
+
+    local origin = nil
+    pcall(function() origin = root.Position end)
+    local targets = Mobs.selectTargets(entries, Config.data, origin)
+    add(string.format("사거리 %d 안: %d마리", Config.data.mobRadius, #targets))
+    if #targets == 0 then
+        local nearest = nil
+        for _, entry in ipairs(entries) do
+            if entry.root then
+                local okDist, value = pcall(function()
+                    return (entry.root.Position - origin).Magnitude
+                end)
+                if okDist and (nearest == nil or value < nearest) then nearest = value end
+            end
+        end
+        if nearest then
+            add(string.format("제일 가까운 몹이 %.0f 떨어져 있다. 사거리를 그 위로 올려라.", nearest))
+        else
+            add("거리를 잴 수 있는 몹이 없다.")
+        end
+        return lines
+    end
+
+    add("가장 가까운 대상: " .. tostring(targets[1].name)
+        .. string.format(" (%.0f)", targets[1].distance))
+
+    if Config.data.mobMode == "tool" then
+        local tool, why = Mobs.equipTool()
+        if not tool then
+            add("무기를 못 찾았다: " .. tostring(why))
+            add("가방에 Tool 이 없다면 이 게임은 Tool 방식이 아니다. 방식을 바꿔봐라.")
+            return lines
+        end
+        add("무기: " .. tostring(tool.Name))
+        local handle = Mobs.toolHandle(tool)
+        add("때릴 부품: " .. (handle and tostring(handle.Name) or "없음"))
+    end
+
+    local ok, why = Mobs.swing(targets[1])
+    add("한 대 휘두른 결과: " .. (ok and "나감" or ("실패 - " .. tostring(why))))
+    if ok then
+        add("여기까지 나갔는데 체력이 안 줄면, 서버가 이 방식을 안 받는 거다.")
+        add("덤프 탭에서 실시간 기록을 켜고 직접 한 대 때려봐라. 거기 찍히는 게 정답이다.")
+    end
+    return lines
 end
 
 --- Which of those to hit this pass: alive, named right, in range,
@@ -2143,23 +2263,26 @@ function UI.buildMobs(parent)
         function(value) Config.data.mobAliveOnly = value end)
 
     local tools = row(parent, 46)
-    button(tools, "몹 세어보기", function()
-        local found = Mobs.gather(true)
-        UI.note("플레이어 제외 몹 " .. tostring(#found) .. "마리")
+    button(tools, "진단", function()
+        for _, line in ipairs(Mobs.diagnose()) do UI.note(line) end
     end, 140)
     button(tools, "한 번 공격", function()
         UI.note("타격 " .. tostring(Mobs.tick()))
     end, 140)
     toggle(parent, "자동 공격", function() return Mobs.running end, Mobs.setRunning)
 
-    local view = label(parent, "", 11, COLORS.dim, 60)
+    local view = label(parent, "", 11, COLORS.dim, 110)
     local function paint()
         if not view then return end
         local gaps = Config.missing("mobs")
         local state = (#gaps == 0) and "준비됨" or ("필요: " .. table.concat(gaps, ", "))
+        local scan = Mobs.lastScan
         pcall(function()
-            view.Text = string.format("%s\n최근 대상 %d / 누적 타격 %d",
-                state, Mobs.lastCount, Mobs.swings)
+            view.Text = string.format(
+                "%s\n검사 %d%s / Humanoid %d / 플레이어 %d / 몹 %d\n최근 대상 %d / 누적 타격 %d",
+                state, scan.scanned, scan.capped and "(잘림)" or "",
+                scan.humanoids, scan.players, scan.mobs,
+                Mobs.lastCount, Mobs.swings)
         end)
     end
     paint()
