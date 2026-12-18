@@ -209,6 +209,17 @@ Config.data = {
     -- Optional glob. nil means whichever Tool is already held, or the
     -- first one in the backpack.
     mobToolName = nil,
+    -- Activate() reaches the server a moment after the touch does, so a
+    -- weapon that only damages while its swing flag is up can be missed
+    -- by a touch fired in the same instant. The touch is repeated across
+    -- a short window after the swing instead of once alongside it.
+    mobSwingDelayMs = 120,
+    mobTouchRepeat = 3,
+    -- Where the server checks that you are really next to the thing you
+    -- hit, standing off defeats the hit. This closes the gap for the
+    -- swing itself.
+    mobCloseIn = false,
+    mobCloseInOffset = 4,
     mobRadius = 25,
     mobMaxTargets = 5,
     mobPeriod = 0.25,
@@ -1372,8 +1383,14 @@ function Mobs.diagnose()
     local ok, why = Mobs.swing(targets[1])
     add("한 대 휘두른 결과: " .. (ok and "나감" or ("실패 - " .. tostring(why))))
     if ok then
-        add("여기까지 나갔는데 체력이 안 줄면, 서버가 이 방식을 안 받는 거다.")
-        add("덤프 탭에서 실시간 기록을 켜고 직접 한 대 때려봐라. 거기 찍히는 게 정답이다.")
+        add("나갔는데 체력이 안 줄면 순서대로 시도해라:")
+        add("1) 「붙어서 때리기」 켜기 - 서버가 거리를 검사하는 경우")
+        if Config.data.mobKeepAway then
+            add("   (지금 「떨어져 있기」가 켜져 있다. 터치 방식과 서로 어긋난다)")
+        end
+        add("2) 「휘두름 간격」을 200~300 으로 올리기 - 서버 판정이 늦는 경우")
+        add("3) 덤프 탭 실시간 기록 켜고 직접 한 대 때리기 - 원격 방식인 경우")
+        add("   거기 찍히는 호출이 정답이다. 그게 나오면 방식을 원격으로 바꿔라.")
     end
     return lines
 end
@@ -1623,7 +1640,36 @@ function Mobs.toolHandle(tool)
     return nil
 end
 
+--- Press a part against another and let go.
+function Mobs.touchPair(a, b)
+    if not (a and b) then return false end
+    return pcall(function()
+        Env.firetouchinterest(a, b, 0)
+        Env.firetouchinterest(a, b, 1)
+    end)
+end
+
+--- Stand next to the target for the swing. Only used when the server is
+--- checking the distance for itself; it is off by default because it
+--- moves you around visibly.
+function Mobs.closeIn(target)
+    if not Config.data.mobCloseIn or not target or not target.root then return false end
+    local _, _, root = Char.get()
+    if not root then return false end
+    return pcall(function()
+        local spot = Mobs.perchPosition(
+            target.root.Position, root.Position, 0, Config.data.mobCloseInOffset)
+        root.CFrame = CFrame.new(spot.X, spot.Y, spot.Z)
+    end)
+end
+
 --- Swing the held tool and put its handle against the target.
+---
+--- The touch goes out immediately and then again across the next few
+--- frames. Activate() and the touch take separate trips to the server,
+--- so a weapon that only damages while its swing flag is up will miss a
+--- touch that lands first; repeating covers that window without
+--- blocking the run loop.
 function Mobs.swingTool(target)
     if not Env.firetouchinterest then return false, "executor lacks firetouchinterest" end
     local tool, why = Mobs.equipTool()
@@ -1631,11 +1677,26 @@ function Mobs.swingTool(target)
     local handle = Mobs.toolHandle(tool)
     if not handle then return false, "tool has no part to hit with" end
     if not target.root then return false, "target has no part to touch" end
+
+    Mobs.closeIn(target)
     pcall(function() tool:Activate() end)
-    local fired = pcall(function()
-        Env.firetouchinterest(handle, target.root, 0)
-        Env.firetouchinterest(handle, target.root, 1)
-    end)
+    local fired = Mobs.touchPair(handle, target.root)
+
+    local repeats = math.max(0, Config.data.mobTouchRepeat or 0)
+    local gap = math.max(0, Config.data.mobSwingDelayMs or 0) / 1000
+    if repeats > 0 and gap > 0 and task and task.delay then
+        for index = 1, repeats do
+            pcall(function()
+                task.delay(gap * index, function()
+                    -- the mob may be dead or gone by now
+                    local alive = false
+                    pcall(function() alive = target.root.Parent ~= nil end)
+                    if alive then Mobs.touchPair(handle, target.root) end
+                end)
+            end)
+        end
+    end
+
     if fired then return true end
     return false, "touch refused"
 end
@@ -1685,7 +1746,11 @@ function Mobs.tick()
     Mobs.lastCount = #targets
     if #targets == 0 then return 0 end
 
-    Mobs.keepAway(targets[1])
+    -- Closing in and keeping away pull in opposite directions; the swing
+    -- wins, because a hit that does not land is worth nothing.
+    if not Config.data.mobCloseIn then
+        Mobs.keepAway(targets[1])
+    end
     Mobs.faceTarget(targets[1])
     local hit = 0
     for _, target in ipairs(targets) do
@@ -2248,6 +2313,18 @@ function UI.buildMobs(parent)
             Mobs.expandHitbox()
         end
     end, 5)
+
+    stepper(parent, "휘두름 간격 (ms)", function() return Config.data.mobSwingDelayMs end,
+        function(value) Config.data.mobSwingDelayMs = math.max(0, value) end, 20)
+    stepper(parent, "터치 반복", function() return Config.data.mobTouchRepeat end,
+        function(value) Config.data.mobTouchRepeat = math.max(0, value) end, 1)
+    toggle(parent, "붙어서 때리기", function() return Config.data.mobCloseIn end,
+        function(value)
+            Config.data.mobCloseIn = value
+            if value then UI.note("붙어서 때리기 켬 - 떨어져 있기는 무시된다") end
+        end)
+    stepper(parent, "붙는 거리", function() return Config.data.mobCloseInOffset end,
+        function(value) Config.data.mobCloseInOffset = math.max(1, value) end, 1)
 
     label(parent, "거리 유지 (무적이 아니다. 체력은 서버가 정한다)", 12, COLORS.acc, 38)
     toggle(parent, "몹에게서 떨어져 있기", function() return Config.data.mobKeepAway end,
