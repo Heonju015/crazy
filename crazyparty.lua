@@ -583,6 +583,9 @@ function Discover.record(remote, method, ...)
         count = 1,
         args = Util.describeArgs(args, argCount),
         argCount = argCount,
+        -- the values themselves, so a captured call can be matched
+        -- against the mob it was aimed at and turned into a template
+        values = args,
     }
     Discover.callIndex[key] = entry
     Discover.calls[#Discover.calls + 1] = entry
@@ -1390,8 +1393,8 @@ function Mobs.diagnose()
         if Config.data.mobKeepAway and Config.data.mobCloseIn then
             add("   (떨어져 있기와 붙어서 때리기가 둘 다 켜져 있다. 붙기가 이긴다)")
         end
-        add("4) 덤프 탭 실시간 기록 켜고 직접 한 대 때리기 - 원격 방식인 경우")
-        add("   거기 찍히는 호출이 정답이다. 그게 나오면 방식을 원격으로 바꿔라.")
+        add("4) 「내 공격 배우기」 누르고 직접 한 대 때리기 - 원격 방식인 경우")
+        add("   게임이 쏘는 호출을 그대로 받아 적고 방식까지 바꿔준다.")
     end
     return lines
 end
@@ -1794,6 +1797,119 @@ function Mobs.tick()
     end
     Mobs.swings = Mobs.swings + hit
     return hit
+end
+
+-- ---- learning the game's own attack ---------------------------------
+-- Everything above needs a remote path and an argument shape, and
+-- reading those off the dump by hand is six steps. This does it in one:
+-- watch what the game fires while you hit a mob yourself, then work out
+-- which argument was the mob and write the template.
+
+Mobs.learning = false
+Mobs.learnUntil = 0
+Mobs.learnSnapshot = nil
+
+--- Which $TARGET token, if any, this value stands for.
+function Mobs.matchToken(value, entries)
+    if value == nil then return nil end
+    for _, entry in ipairs(entries or {}) do
+        if value == entry.humanoid then return "$TARGET_HUM" end
+        if value == entry.model then return "$TARGET_CHAR" end
+        if entry.root ~= nil and value == entry.root then return "$TARGET_ROOT" end
+        if type(value) == "string" and value == entry.name then return "$TARGET_NAME" end
+    end
+    return nil
+end
+
+--- Turn one captured call into a template. Returns the template and how
+--- many arguments were recognised as the target.
+function Mobs.templateFrom(entry, entries)
+    local template = {}
+    local matched = 0
+    for index = 1, (entry.argCount or 0) do
+        local value = entry.values and entry.values[index]
+        local token = Mobs.matchToken(value, entries)
+        if token then
+            template[index] = token
+            matched = matched + 1
+        else
+            local kind = typeof(value)
+            if kind == "number" or kind == "string" or kind == "boolean" then
+                template[index] = value
+            else
+                -- something this script cannot reproduce; keep the slot
+                -- so the shape stays right and say so afterwards
+                template[index] = tostring(value)
+            end
+        end
+    end
+    return template, matched
+end
+
+--- Pick the call most likely to be the attack: one that names a mob.
+function Mobs.pickLearned(calls, entries)
+    local fallback = nil
+    for _, entry in ipairs(calls) do
+        local _, matched = Mobs.templateFrom(entry, entries)
+        if matched > 0 then return entry, matched end
+        fallback = fallback or entry
+    end
+    return fallback, 0
+end
+
+function Mobs.learnStart(seconds)
+    local ok, missing = Env.has("hookmetamethod", "getnamecallmethod")
+    if not ok then
+        return false, "이 실행기로는 못 배운다 (" .. tostring(missing) .. " 없음)"
+    end
+    if Mobs.learning then return false, "이미 보고 있다" end
+    Discover.clear()
+    local started, why = Discover.startLive()
+    if not started then return false, tostring(why) end
+    Mobs.learning = true
+    Mobs.learnSnapshot = Mobs.gather(true)
+    local window = seconds or 10
+    if task and task.delay then
+        task.delay(window, function() pcall(Mobs.learnFinish) end)
+    end
+    return true, string.format("보고 있다. 지금 몹을 직접 한 대 때려라 (%d초)", window)
+end
+
+function Mobs.learnFinish()
+    if not Mobs.learning then return false, "보고 있지 않았다" end
+    Mobs.learning = false
+    Discover.stopLive()
+
+    local entries = Mobs.gather(true)
+    for _, entry in ipairs(Mobs.learnSnapshot or {}) do
+        entries[#entries + 1] = entry
+    end
+    Mobs.learnSnapshot = nil
+
+    if #Discover.calls == 0 then
+        Log.add("아무 원격도 안 찍혔다. 정말 때렸나? 아니면 이 게임은 원격을 안 쓴다.")
+        return false, "기록된 호출 없음"
+    end
+
+    local entry, matched = Mobs.pickLearned(Discover.calls, entries)
+    if not entry then return false, "쓸 만한 호출 없음" end
+
+    local template = Mobs.templateFrom(entry, entries)
+    Config.data.mobRemote = entry.path
+    Config.data.mobArgs = template
+    Config.data.mobIsFunction = (entry.method == "InvokeServer")
+    Config.data.mobMode = "remote"
+
+    local shown = {}
+    for index = 1, #template do shown[index] = tostring(template[index]) end
+    Log.add("배웠다: " .. entry.path .. ":" .. entry.method)
+    Log.add("인자: " .. table.concat(shown, ", "))
+    if matched == 0 then
+        Log.add("경고: 어느 인자가 몹인지 못 찾았다. 인자 칸을 직접 고쳐야 할 수도 있다.")
+        Log.add("찍힌 호출 전체는 덤프 탭 「기록 보기」에 있다.")
+    end
+    Log.add("방식을 원격으로 바꿨다. 「한 번 공격」으로 확인해라.")
+    return true, "배웠다: " .. entry.path
 end
 
 function Mobs.setRunning(on)
@@ -2368,6 +2484,12 @@ function UI.buildMobs(parent)
         function(value) Config.data.mobFaceTarget = value end)
     toggle(parent, "살아있는 몹만", function() return Config.data.mobAliveOnly end,
         function(value) Config.data.mobAliveOnly = value end)
+
+    label(parent, "데미지가 안 들어가면 이걸 눌러라", 12, COLORS.acc, 24)
+    button(parent, "내 공격 배우기 (10초)", function()
+        local ok, why = Mobs.learnStart(10)
+        UI.note(tostring(why))
+    end, 300)
 
     local tools = row(parent, 46)
     button(tools, "진단", function()
