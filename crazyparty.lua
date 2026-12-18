@@ -233,7 +233,8 @@ Config.data = {
     -- server's call, not this script's. Growing the weapon hitbox makes
     -- a touch-mode hit land from further out; nothing on this side
     -- extends a range check the server does for itself.
-    -- 0 leaves the hitbox alone.
+    -- 0 leaves the weapon exactly as it is, which is the default and
+    -- the only state in which this script never touches its size.
     mobHitboxExpand = 0,
 
     -- ---- staying out of reach ----
@@ -1387,14 +1388,13 @@ function Mobs.diagnose()
     add("한 대 휘두른 결과: " .. (ok and "나감" or ("실패 - " .. tostring(why))))
     if ok then
         add("나갔는데 체력이 안 줄면 순서대로 시도해라:")
-        add("1) 「히트박스 크기」를 20~40 으로 - 제자리에서 닿는 범위를 넓힌다")
+        add("1) 「내 공격 배우기」 - 원격 방식이면 이것 하나로 끝난다")
         add("2) 「휘두름 간격」을 200~300 으로 올리기 - 서버 판정이 늦는 경우")
-        add("3) 그래도면 「붙어서 때리기」 - 서버가 거리를 검사하는 경우 (움직인다)")
+        add("3) 「붙어서 때리기」 - 서버가 거리를 검사하는 경우 (너를 움직인다)")
         if Config.data.mobKeepAway and Config.data.mobCloseIn then
             add("   (떨어져 있기와 붙어서 때리기가 둘 다 켜져 있다. 붙기가 이긴다)")
         end
-        add("4) 「내 공격 배우기」 누르고 직접 한 대 때리기 - 원격 방식인 경우")
-        add("   게임이 쏘는 호출을 그대로 받아 적고 방식까지 바꿔준다.")
+        add("4) 「히트박스 크기」 올리기 - 닿는 범위는 넓어지지만 무기가 커 보인다")
     end
     return lines
 end
@@ -2449,8 +2449,8 @@ function UI.buildMobs(parent)
             Config.data.mobHitbox = (value ~= "" and value) or nil
             UI.note("히트박스: " .. tostring(Config.data.mobHitbox))
         end)
-    label(parent, "제자리에서 넓게 때리려면 이 크기를 올려라", 11, COLORS.dim, 24)
-    stepper(parent, "히트박스 크기 (0=원래대로)", function()
+    label(parent, "0 이면 무기에 손대지 않는다 (기본값)", 11, COLORS.dim, 24)
+    stepper(parent, "히트박스 크기 (0=건드리지 않음)", function()
         return Config.data.mobHitboxExpand
     end, function(value)
         Config.data.mobHitboxExpand = math.max(0, value)
@@ -2738,6 +2738,10 @@ function CrazyParty:Start()
         connect(LocalPlayer.CharacterAdded, function()
             task.spawn(function()
                 task.wait(1)
+                -- the old weapon went with the old character; drop the
+                -- note of its size so nothing stale is restored onto a
+                -- new one
+                Mobs.restoreHitbox()
                 Move.applySpeed()
                 if Move.flying then
                     Move.setFly(false)
