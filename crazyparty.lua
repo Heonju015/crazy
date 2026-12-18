@@ -1384,12 +1384,13 @@ function Mobs.diagnose()
     add("한 대 휘두른 결과: " .. (ok and "나감" or ("실패 - " .. tostring(why))))
     if ok then
         add("나갔는데 체력이 안 줄면 순서대로 시도해라:")
-        add("1) 「붙어서 때리기」 켜기 - 서버가 거리를 검사하는 경우")
-        if Config.data.mobKeepAway then
-            add("   (지금 「떨어져 있기」가 켜져 있다. 터치 방식과 서로 어긋난다)")
-        end
+        add("1) 「히트박스 크기」를 20~40 으로 - 제자리에서 닿는 범위를 넓힌다")
         add("2) 「휘두름 간격」을 200~300 으로 올리기 - 서버 판정이 늦는 경우")
-        add("3) 덤프 탭 실시간 기록 켜고 직접 한 대 때리기 - 원격 방식인 경우")
+        add("3) 그래도면 「붙어서 때리기」 - 서버가 거리를 검사하는 경우 (움직인다)")
+        if Config.data.mobKeepAway and Config.data.mobCloseIn then
+            add("   (떨어져 있기와 붙어서 때리기가 둘 다 켜져 있다. 붙기가 이긴다)")
+        end
+        add("4) 덤프 탭 실시간 기록 켜고 직접 한 대 때리기 - 원격 방식인 경우")
         add("   거기 찍히는 호출이 정답이다. 그게 나오면 방식을 원격으로 바꿔라.")
     end
     return lines
@@ -1504,14 +1505,35 @@ function Mobs.findHitbox()
     return nil
 end
 
+--- The part that does the hitting right now: the held tool's handle in
+--- tool mode, the named part otherwise.
+function Mobs.currentHitbox()
+    if Config.data.mobMode == "tool" then
+        local tool = Mobs.heldTool()
+        if not tool then return nil end
+        return Mobs.toolHandle(tool)
+    end
+    return Mobs.findHitbox()
+end
+
 --- Grow the weapon part so a touch reaches further, remembering what it
---- was. Called once when the loop starts, undone when it stops.
+--- was. Reaching further is how you hit what is around you without
+--- being moved to it, so this applies in tool mode too, and follows the
+--- weapon when you change it.
 function Mobs.expandHitbox()
     local size = Config.data.mobHitboxExpand
-    if not size or size <= 0 then return false, "off" end
-    if Mobs.hitboxOriginal then return true, "already expanded" end
-    local hitbox = Mobs.findHitbox()
-    if not hitbox then return false, "hitbox not found: " .. tostring(Config.data.mobHitbox) end
+    if not size or size <= 0 then
+        Mobs.restoreHitbox()
+        return false, "off"
+    end
+    local hitbox = Mobs.currentHitbox()
+    local saved = Mobs.hitboxOriginal
+    if saved and saved.part == hitbox then return true, "already expanded" end
+    if saved then Mobs.restoreHitbox() end
+    if not hitbox then
+        return false, "hitbox not found: " .. tostring(
+            Config.data.mobMode == "tool" and "held tool" or Config.data.mobHitbox)
+    end
     local okRead, original, wasCollide = pcall(function()
         return hitbox.Size, hitbox.CanCollide
     end)
@@ -1649,9 +1671,10 @@ function Mobs.touchPair(a, b)
     end)
 end
 
---- Stand next to the target for the swing. Only used when the server is
---- checking the distance for itself; it is off by default because it
---- moves you around visibly.
+--- Stand next to the target for the swing. Only for a place where the
+--- server checks the distance itself: it moves you, so it is off by
+--- default and, when on, runs once per pass against the nearest mob -
+--- never once per target, which dragged you between every mob in range.
 function Mobs.closeIn(target)
     if not Config.data.mobCloseIn or not target or not target.root then return false end
     local _, _, root = Char.get()
@@ -1678,7 +1701,9 @@ function Mobs.swingTool(target)
     if not handle then return false, "tool has no part to hit with" end
     if not target.root then return false, "target has no part to touch" end
 
-    Mobs.closeIn(target)
+    -- Size is applied here, not only at start, so it follows a weapon
+    -- change and comes back when you set it to 0.
+    pcall(Mobs.expandHitbox)
     pcall(function() tool:Activate() end)
     local fired = Mobs.touchPair(handle, target.root)
 
@@ -1746,9 +1771,13 @@ function Mobs.tick()
     Mobs.lastCount = #targets
     if #targets == 0 then return 0 end
 
-    -- Closing in and keeping away pull in opposite directions; the swing
-    -- wins, because a hit that does not land is worth nothing.
-    if not Config.data.mobCloseIn then
+    -- Once per pass, against the nearest mob only. Moving per target
+    -- walked the character around every mob in range, which is not what
+    -- "hit what is near me" means. Closing in and keeping away pull in
+    -- opposite directions, so the swing wins.
+    if Config.data.mobCloseIn then
+        Mobs.closeIn(targets[1])
+    else
         Mobs.keepAway(targets[1])
     end
     Mobs.faceTarget(targets[1])
@@ -1771,7 +1800,7 @@ function Mobs.setRunning(on)
     Mobs.running = on and true or false
     if Mobs.running then
         Mobs.cacheAt = -1
-        if Config.data.mobMode == "touch" and Config.data.mobHitboxExpand > 0 then
+        if Config.data.mobHitboxExpand > 0 then
             local ok, why = Mobs.expandHitbox()
             if not ok and why ~= "off" then Log.add("hitbox: " .. tostring(why)) end
         end
@@ -2304,6 +2333,7 @@ function UI.buildMobs(parent)
             Config.data.mobHitbox = (value ~= "" and value) or nil
             UI.note("히트박스: " .. tostring(Config.data.mobHitbox))
         end)
+    label(parent, "제자리에서 넓게 때리려면 이 크기를 올려라", 11, COLORS.dim, 24)
     stepper(parent, "히트박스 크기 (0=원래대로)", function()
         return Config.data.mobHitboxExpand
     end, function(value)
@@ -2318,7 +2348,7 @@ function UI.buildMobs(parent)
         function(value) Config.data.mobSwingDelayMs = math.max(0, value) end, 20)
     stepper(parent, "터치 반복", function() return Config.data.mobTouchRepeat end,
         function(value) Config.data.mobTouchRepeat = math.max(0, value) end, 1)
-    toggle(parent, "붙어서 때리기", function() return Config.data.mobCloseIn end,
+    toggle(parent, "붙어서 때리기 (몹 옆으로 이동한다)", function() return Config.data.mobCloseIn end,
         function(value)
             Config.data.mobCloseIn = value
             if value then UI.note("붙어서 때리기 켬 - 떨어져 있기는 무시된다") end
